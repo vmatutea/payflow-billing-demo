@@ -1,6 +1,6 @@
 # payflow-billing-demo
 
-A small Python demo of a billing service that charges customer invoices through a payment gateway. It shows a migration from an untyped legacy payment client to a typed, validated one.
+A small Python demo of a billing service that charges customer invoices through a payment gateway. It exposes the service over HTTP with FastAPI, and it shows a migration from an untyped legacy payment client to a typed, validated one.
 
 The payment gateway is simulated. No network calls are made and no money moves; each charge returns a randomly generated transaction ID.
 
@@ -8,25 +8,28 @@ The payment gateway is simulated. No network calls are made and no money moves; 
 
 ```
 app/
+  api.py               FastAPI app with the POST /invoices endpoint
   billing_service.py   BillingService: processes invoices through a payment gateway
   payment_gateway.py   PaymentRequest, PaymentReceipt and PaymentGatewayClient (current client)
   legacy_gateway.py    LegacyPaymentClient (old client, kept for the migration audit)
 tests/
+  test_api.py          HTTP tests for POST /invoices using FastAPI's TestClient
   test_billing.py      Tests for the gateway models, client and billing service
 pytest.ini             Puts the repository root on the import path for pytest
 ```
 
 ## How it works
 
-A caller asks `BillingService` to process an invoice. The service turns the input into a `PaymentRequest`, which validates it. It then charges the request through the gateway and turns the resulting `PaymentReceipt` into a plain dictionary.
+An HTTP client sends an invoice to `POST /invoices`. The API passes it to `BillingService`, which turns the input into a `PaymentRequest` that validates it. The service then charges the request through the gateway and turns the resulting `PaymentReceipt` into a plain dictionary, which the API returns as JSON.
 
 ```mermaid
 flowchart LR
-    caller(["Caller"])
-    result[/"Invoice result (dict)<br/>invoice_status, transaction_id,<br/>charged_amount, currency"/]
-    failure[/"ValueError<br/>Payment failed: invalid_amount<br/>Payment failed: invalid_currency"/]
+    caller(["HTTP client"])
+    ok[/"HTTP 200<br/>invoice_status, transaction_id,<br/>charged_amount, currency"/]
+    bad[/"HTTP 400<br/>detail: Payment failed: invalid_amount<br/>or Payment failed: invalid_currency"/]
 
     subgraph app["app/"]
+        api["FastAPI app<br/>api.py<br/>POST /invoices"]
         billing["BillingService<br/>billing_service.py"]
 
         subgraph gateway["payment_gateway.py"]
@@ -38,14 +41,16 @@ flowchart LR
         legacy["LegacyPaymentClient<br/>legacy_gateway.py<br/>not used, kept for audit"]
     end
 
-    tests["tests/test_billing.py"]
+    tests["tests/<br/>test_api.py, test_billing.py"]
 
-    caller -->|"process_invoice()"| billing
+    caller -->|"POST /invoices"| api
+    api -->|"process_invoice()"| billing
     billing -->|"1. builds"| request
-    billing -.->|"input rejected"| failure
     billing -->|"2. charge(request)"| client
     client -->|"3. returns"| receipt
-    billing -->|"4. returns"| result
+    api -->|"result"| ok
+    api -.->|"ValueError"| bad
+    tests -.->|"tests"| api
     tests -.->|"tests"| billing
     tests -.->|"tests"| gateway
 
@@ -54,6 +59,24 @@ flowchart LR
 ```
 
 Solid arrows show the normal flow of a successful charge. Dotted arrows show the error path and what the tests cover. `LegacyPaymentClient` has a dashed border because nothing calls it anymore.
+
+### `app/api.py`
+
+`app` is a FastAPI application with one endpoint.
+
+`POST /invoices` accepts a JSON body:
+
+| Field          | Type    | Required | Default |
+| -------------- | ------- | -------- | ------- |
+| `customer_id`  | string  | yes      |         |
+| `amount_cents` | integer | yes      |         |
+| `currency`     | string  | no       | `"EUR"` |
+
+It calls `BillingService().process_invoice(...)` and responds with:
+
+- **200** and the invoice result when the charge succeeds.
+- **400** and `{"detail": "Payment failed: invalid_amount"}` or `{"detail": "Payment failed: invalid_currency"}` when `BillingService` raises `ValueError`.
+- **422** when the body is malformed, for example a missing `customer_id` or a non-integer `amount_cents`. FastAPI returns this before the endpoint runs.
 
 ### `app/payment_gateway.py`
 
@@ -91,7 +114,36 @@ If the input is invalid, it raises `ValueError` with the message `Payment failed
 - Transaction IDs now start with `pay_` instead of `legacy_`.
 - An empty currency is now rejected with `Payment failed: invalid_currency`. The legacy client accepted it.
 
-## Usage
+## Setup
+
+Requires Python 3.9 or newer.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install fastapi uvicorn httpx pytest
+```
+
+`httpx` is needed by FastAPI's `TestClient` in the API tests.
+
+## Running the API
+
+```sh
+.venv/bin/uvicorn app.api:app --reload
+```
+
+The server listens on http://127.0.0.1:8000, and interactive API docs are at http://127.0.0.1:8000/docs.
+
+```sh
+curl -X POST http://127.0.0.1:8000/invoices \
+  -H "Content-Type: application/json" \
+  -d '{"customer_id": "cus_123", "amount_cents": 2500, "currency": "eur"}'
+```
+
+```json
+{"invoice_status": "paid", "transaction_id": "pay_1a2b3c4d", "charged_amount": 2500, "currency": "EUR"}
+```
+
+## Using the service from Python
 
 ```python
 from app.billing_service import BillingService
@@ -103,12 +155,9 @@ print(result["transaction_id"], result["charged_amount"], result["currency"])
 
 ## Running the tests
 
-Requires Python 3.9 or newer and pytest.
-
 ```sh
-python3 -m venv .venv
-.venv/bin/pip install pytest
 .venv/bin/pytest
 ```
 
-The tests cover request validation, the gateway receipt and transaction IDs, the billing service's return format and error messages, injecting a custom gateway, and skipping the gateway when validation fails.
+- `tests/test_api.py` covers a successful charge (200), the default currency, an invalid amount (400) and an empty currency (400).
+- `tests/test_billing.py` covers request validation, the gateway receipt and transaction IDs, the billing service's return format and error messages, injecting a custom gateway, and skipping the gateway when validation fails.
