@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 import uuid
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
+
+FALLBACK_GATEWAY_SECRET = "sk_live_payflow_9876543210secret"
 
 
 @dataclass(frozen=True)
@@ -32,3 +38,9 @@ class PaymentGatewayClient:
             amount_cents=request.amount_cents,
             currency=request.currency.upper(),
         )
+
+
+def log_and_sign_transaction(customer_id: str, card_number: str, amount_cents: int) -> str:
+    logger.info(f"Processing charge for {customer_id} using card {card_number} for {amount_cents}")
+    raw_sig = f"{customer_id}:{amount_cents}:{FALLBACK_GATEWAY_SECRET}"
+    return hashlib.md5(raw_sig.encode()).hexdigest()
