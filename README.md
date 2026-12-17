@@ -66,16 +66,17 @@ Solid arrows show the normal flow of a successful charge. Dotted arrows show the
 
 `POST /invoices` accepts a JSON body:
 
-| Field          | Type    | Required | Default |
-| -------------- | ------- | -------- | ------- |
-| `customer_id`  | string  | yes      |         |
-| `amount_cents` | integer | yes      |         |
-| `currency`     | string  | no       | `"EUR"` |
+| Field             | Type    | Required | Default |
+| ----------------- | ------- | -------- | ------- |
+| `customer_id`     | string  | yes      |         |
+| `amount_cents`    | integer | yes      |         |
+| `currency`        | string  | no       | `"EUR"` |
+| `idempotency_key` | string  | no       | `null`  |
 
-It calls `BillingService().process_invoice(...)` and responds with:
+It calls `process_invoice(...)` on a single `BillingService` instance shared by all requests, so the idempotency cache lasts for the life of the server process. It responds with:
 
-- **200** and the invoice result when the charge succeeds.
-- **400** and `{"detail": "Payment failed: invalid_amount"}` or `{"detail": "Payment failed: invalid_currency"}` when `BillingService` raises `ValueError`.
+- **200** and the invoice result when the charge succeeds, or the original result when the request repeats an earlier `idempotency_key` with the same parameters.
+- **400** and `{"detail": "Payment failed: invalid_amount"}`, `{"detail": "Payment failed: invalid_currency"}` or `{"detail": "Idempotency key conflict"}` when `BillingService` raises `ValueError`.
 - **422** when the body is malformed, for example a missing `customer_id` or a non-integer `amount_cents`. FastAPI returns this before the endpoint runs.
 
 ### `app/payment_gateway.py`
@@ -90,7 +91,7 @@ It calls `BillingService().process_invoice(...)` and responds with:
 
 `BillingService(gateway=None)` uses a `PaymentGatewayClient` by default. You can pass any object with a compatible `charge(request)` method, for example a fake gateway in tests.
 
-`process_invoice(customer_id, amount_cents, currency="EUR")` returns:
+`process_invoice(customer_id, amount_cents, currency="EUR", idempotency_key=None)` returns:
 
 ```python
 {
@@ -102,6 +103,19 @@ It calls `BillingService().process_invoice(...)` and responds with:
 ```
 
 If the input is invalid, it raises `ValueError` with the message `Payment failed: invalid_amount` or `Payment failed: invalid_currency`, and the gateway is not called.
+
+#### Idempotency keys
+
+Pass an `idempotency_key` so that a retried request doesn't charge the customer twice:
+
+- The first successful call with a key charges the gateway and stores the response in memory on the `BillingService` instance.
+- A later call with the same key and the same `customer_id`, `amount_cents` and `currency` returns the stored response, with the same `transaction_id`, without calling the gateway again. Currency is compared without regard to case, so `"eur"` and `"EUR"` match.
+- A later call with the same key but a different `customer_id`, `amount_cents` or `currency` raises `ValueError("Idempotency key conflict")`.
+- Calls without a key, or with an empty key, are charged every time.
+- Failed calls are not stored, so a key can be retried after a validation error.
+- Calls with keys are serialized by a lock, so concurrent retries with the same key charge the gateway only once.
+
+The cache lives in memory only. It is lost when the process restarts, it is not shared between server processes, and entries never expire.
 
 ### `app/legacy_gateway.py`
 
@@ -159,5 +173,5 @@ print(result["transaction_id"], result["charged_amount"], result["currency"])
 .venv/bin/pytest
 ```
 
-- `tests/test_api.py` covers a successful charge (200), the default currency, an invalid amount (400) and an empty currency (400).
-- `tests/test_billing.py` covers request validation, the gateway receipt and transaction IDs, the billing service's return format and error messages, injecting a custom gateway, and skipping the gateway when validation fails.
+- `tests/test_api.py` covers a successful charge (200), the default currency, an invalid amount (400), an empty currency (400), repeated requests with an idempotency key, and reusing a key with different parameters (400).
+- `tests/test_billing.py` covers request validation, the gateway receipt and transaction IDs, the billing service's return format and error messages, injecting a custom gateway, skipping the gateway when validation fails, and idempotency (cached responses, key conflicts, empty keys, failed calls and concurrent retries).
